@@ -1,0 +1,20 @@
+# Downloaded videos and anything derived from them are NOT licensed for redistribution.
+videos/
+clips_raw/
+data*/
+out*/
+runs/
+*.mp4
+*.webm
+*.mkv
+*.info.json
+*.raw.npz
+*.npz
+*.jpg
+*.pt
+*.onnx
+brace/
+__pycache__/
+.pytest_cache/
+*.pyc
+.venv/

@@ -1,0 +1,11 @@
+numpy>=1.24
+opencv-python-headless>=4.8
+onnxruntime>=1.16        # use onnxruntime-gpu for CUDA
+rtmlib>=0.0.13           # default pose backend: YOLOX + RTMPose (ONNX)
+tqdm
+matplotlib               # --plot and figures
+torch>=2.1               # coach model (CPU is fine)
+yt-dlp                   # flare_pose.download
+pytest
+# Optional second pose backend:
+# ultralytics>=8.3
