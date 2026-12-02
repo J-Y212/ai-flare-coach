@@ -6,6 +6,7 @@ tqdm
 matplotlib               # --plot and figures
 torch>=2.1               # coach model (CPU is fine)
 yt-dlp                   # flare_pose.download
+imageio-ffmpeg           # bundled ffmpeg: yt-dlp merging, phone video (HEVC) input, browser-playable output
 pytest
 gradio                   # flare_pose.app (upload web app)
 # Optional second pose backend:
