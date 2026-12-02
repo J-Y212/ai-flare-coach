@@ -169,7 +169,8 @@ def main(argv=None):
             except ValueError as e:
                 print(f"  [fail] {aid}: {e}")
                 continue
-            fr = analyse_attempt(raw.kpts, raw.conf, raw.fps, a.start, a.end, a.success, cache=fcache)
+            fr = analyse_attempt(raw.kpts, raw.conf, raw.fps, a.start, a.end, a.success, cache=fcache,
+                                 core=(a.core_start, a.core_end))
             np.savez_compressed(out / "attempts" / f"{aid}.npz", tensor=res["tensor"], conf=res["conf"],
                                 visible=res["visible"], torso_angle=res["torso_angle"],
                                 fps=raw.fps, success=a.success,

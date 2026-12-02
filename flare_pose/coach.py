@@ -80,7 +80,8 @@ def coach(raw, model_path=None, device="cpu"):
         if net is not None:
             clip, per, cpro = _frame_probs(net, raw, a, device)
             success = bool(clip[0] > 0.5)
-        fr = analyse_attempt(raw.kpts, raw.conf, raw.fps, a.start, a.end, success, cache=cache)
+        fr = analyse_attempt(raw.kpts, raw.conf, raw.fps, a.start, a.end, success, cache=cache,
+                             core=(a.core_start, a.core_end))
         if per is not None:
             fr.active = per > 0.5
             if fr.crash is not None:
@@ -132,6 +133,7 @@ def main(argv=None):
     ap.add_argument("--mode", default="lightweight", help="rtmlib pose model size")
     ap.add_argument("--render", help="write an annotated video here, e.g. coached.mp4")
     ap.add_argument("--whole", action="store_true", help="render the whole video, not only attempts")
+    ap.add_argument("--max-labels", type=int, default=2, help="faults drawn per frame (worst first)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -177,7 +179,7 @@ def main(argv=None):
         from .render import render
         verdicts = [f"Attempt {i}: {'SUCCESS' if r['success'] else 'FAIL'}" for i, r in enumerate(rep, 1)]
         render(args.video, raw, freps, verdicts, args.render, step=step, probs=probs,
-               only_attempts=not args.whole)
+               only_attempts=not args.whole, max_labels=args.max_labels)
         print(f"\nannotated video: {args.render}")
 
 

@@ -83,7 +83,7 @@ def draw_timeline(img, rep, t, src_t_frac):
 
 
 def render(video, raw, reports, verdicts, out_path, step=1, freeze_s=1.2, only_attempts=True,
-           probs=None, max_side=960):
+           probs=None, max_side=960, max_labels=2):
     """Write an annotated mp4.
 
     raw:      RawPose at the sampled rate (keypoints in raw.frame_hw pixels).
@@ -130,7 +130,13 @@ def render(video, raw, reports, verdicts, out_path, step=1, freeze_s=1.2, only_a
                 on = probs[ai][lt] > 0.5
             else:
                 on = rep.active[lt]
-            here = [f for f, o in zip(FAULTS, on) if o]
+            # draw only the worst `max_labels` faults per frame (always the crash cause)
+            score = probs[ai][lt] if probs is not None and probs[ai] is not None else rep.severity[lt]
+            order = [FAULTS[j] for j in np.argsort(-np.asarray(score)) if on[j]]
+            if rep.cause in order:
+                order.remove(rep.cause)
+                order.insert(0, rep.cause)
+            here = order[:max_labels]
             crash_text = None
             if rep.crash is not None and t >= rep.crash and rep.cause and rep.cause not in here:
                 here.append(rep.cause)  # keep the cause circled through the fall

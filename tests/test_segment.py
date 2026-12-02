@@ -106,3 +106,14 @@ def test_detects_flare_with_merged_ankles():
     k[s:e, 14] = k[s:e, 13]
     att, _ = find_attempts(k, c, fps)
     assert len(att) == 1 and att[0].start <= s + 5 and att[0].end >= e - 5
+
+
+def test_attempt_does_not_cross_scene_cut():
+    from flare_pose.segment import scene_cuts
+    k, c, fps, (s, e) = track(n_cycles=6)
+    mid = (s + e) // 2
+    k[mid:] += np.array([400.0, 0.0])  # camera cut: dancer jumps across the frame
+    assert scene_cuts(k, c)[mid]
+    att, _ = find_attempts(k, c, fps)
+    assert len(att) == 2
+    assert all(not (a.start < mid < a.end - 1) for a in att)

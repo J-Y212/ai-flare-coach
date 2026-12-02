@@ -155,7 +155,7 @@ def per_frame(k, fps, rules: FaultRules = FaultRules(), seg: SegmentRules = Segm
 
 
 def analyse_attempt(kpts, conf, fps, start, end, success: bool, rules: FaultRules = FaultRules(),
-                    seg: SegmentRules = SegmentRules(), track=None, cache=None):
+                    seg: SegmentRules = SegmentRules(), track=None, cache=None, core=None):
     """FaultReport for one attempt [start, end) of a raw track.
 
     `track`/`cache` let callers reuse the cleaned track and per-frame arrays
@@ -166,7 +166,10 @@ def analyse_attempt(kpts, conf, fps, start, end, success: bool, rules: FaultRule
         cache = per_frame(k, fps, rules, seg)
     active, sev, sup, touch, f = cache
     pad = int(seg.pad_s * fps)
-    core_s, core_e = min(start + pad, end - 1), max(start + 1, end - pad)
+    if core is not None and core[0] is not None:
+        core_s, core_e = int(core[0]), int(core[1])
+    else:
+        core_s, core_e = min(start + pad, end - 1), max(start + 1, end - pad)
     rep = FaultReport(start, end, fps, active[start:end].copy(), sev[start:end].copy(),
                       sup[start:end].copy())
     # entry / exit padding (standing up, sitting down) is not part of the move

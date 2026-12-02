@@ -27,6 +27,8 @@ def crash_track(fps=30.0, cycle_s=0.8, good_cycles=1.5, drop_s=0.6, fault="hips"
     # body on the floor
     lying = flare_frame(0.0, hip_h=0.05)
     lying[[13, 14], 1] = FLOOR - 5
+    last = frames[-1]
+    frames += [last + (lying - last) * (i + 1) / 5 for i in range(5)]  # fall over ~0.17 s
     frames += [lying] * int(0.5 * fps)
     frames += [standing() for _ in range(int(1.0 * fps))]
     k = np.array(frames) + rng.normal(0, 1.0, (len(frames), 17, 2))

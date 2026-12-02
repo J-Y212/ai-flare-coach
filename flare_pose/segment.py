@@ -52,6 +52,8 @@ class SegmentRules:
     pad_s: float = 0.4           # context added before/after (entry and exit)
     floor_win_s: float = 2.0     # window for the running floor estimate
     min_cycles: float = 0.75     # at least this much leg swing to count as an attempt
+    cut_jump: float = 1.5        # mid-hip jump (torso lengths) between frames that marks a scene cut
+    cut_scale: float = 1.6       # ...or a sudden change of torso size by this factor
 
 
 @dataclass
@@ -73,6 +75,8 @@ class Attempt:
     split: float
     success: bool
     tags: list = field(default_factory=list)
+    core_start: int | None = None  # the flare itself, without the entry/exit padding
+    core_end: int | None = None
 
     @property
     def start_s(self):
@@ -180,6 +184,29 @@ def count_cycles(x, fps, min_amp=0.3):
     return (flips + 1) / 2.0 if state != 0 else 0.0
 
 
+def scene_cuts(kpts, conf, rules: SegmentRules = SegmentRules(), conf_thr=0.3):
+    """Bool (T,) True at frame t when t starts a new shot (edited videos).
+
+    Detected from the pose alone: the dancer's hips teleport, or their size
+    jumps, between consecutive frames, or the person appears/disappears.
+    """
+    k = np.asarray(kpts, float).copy()
+    k[np.asarray(conf) < conf_thr] = np.nan
+    hip = np.nanmean(k[:, [L_HIP, R_HIP]], axis=1) if len(k) else np.zeros((0, 2))
+    sho = np.nanmean(k[:, [L_SHO, R_SHO]], axis=1) if len(k) else np.zeros((0, 2))
+    torso = np.linalg.norm(sho - hip, axis=-1)
+    cut = np.zeros(len(k), bool)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ref = np.fmax(torso[1:], torso[:-1])
+        jump = np.linalg.norm(hip[1:] - hip[:-1], axis=-1) / ref
+        ratio = np.fmax(torso[1:], torso[:-1]) / np.fmin(torso[1:], torso[:-1])
+        cut[1:] = (jump > rules.cut_jump) | (ratio > rules.cut_scale)
+    seen = np.isfinite(hip[:, 0])
+    gap = np.zeros(len(k), bool)
+    gap[1:] = seen[1:] & ~seen[:-1]          # person reappears after missing frames
+    return cut | gap
+
+
 def find_attempts(kpts, conf, fps, seg: SegmentRules = SegmentRules(),
                   lab: LabelRules = LabelRules(), conf_thr=0.3):
     """Return (list[Attempt], features dict) for one whole-video track."""
@@ -193,9 +220,17 @@ def find_attempts(kpts, conf, fps, seg: SegmentRules = SegmentRules(),
     w = max(1, int(0.2 * fps))
     posture = np.convolve(posture.astype(float), np.ones(w) / w, mode="same") > 0.5
 
-    runs, gap = [], int(seg.merge_gap_s * fps)
+    # never let an attempt run across a scene cut in edited videos
+    cuts = scene_cuts(kpts, conf, seg, conf_thr)
+    cut_at = np.where(cuts)[0]
+    pieces = []
     for s, e in _runs(posture):
-        if runs and s - runs[-1][1] <= gap:
+        inner = [c for c in cut_at if s < c < e]
+        for a, b in zip([s] + inner, inner + [e]):
+            pieces.append((a, b))
+    runs, gap = [], int(seg.merge_gap_s * fps)
+    for s, e in pieces:
+        if runs and s - runs[-1][1] <= gap and not ((cut_at > runs[-1][0]) & (cut_at <= s)).any():
             runs[-1] = (runs[-1][0], e)
         else:
             runs.append((s, e))
@@ -219,8 +254,12 @@ def find_attempts(kpts, conf, fps, seg: SegmentRules = SegmentRules(),
         if split < lab.split:
             tags.append("legs_closed")
         success = "short" not in tags and "hips_low" not in tags
-        out.append(Attempt(max(0, s - pad), min(T, e + pad), fps, cyc, hip_h, knee, split,
-                           success, tags))
+        prev_cut = cut_at[cut_at <= s]
+        next_cut = cut_at[cut_at >= e]
+        a0 = max(0, s - pad, int(prev_cut[-1]) if len(prev_cut) else 0)
+        a1 = min(T, e + pad, int(next_cut[0]) if len(next_cut) else T)
+        out.append(Attempt(a0, a1, fps, cyc, hip_h, knee, split, success, tags,
+                           core_start=int(s), core_end=int(e)))
     return out, f
 
 
