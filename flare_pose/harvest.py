@@ -29,7 +29,7 @@ from .faults import FAULTS, analyse_attempt, per_frame, resample_bool
 from .segment import TAGS, LabelRules, SegmentRules, clean_track, find_attempts
 
 FIELDS = ["id", "video", "source", "start_s", "end_s", "rotations", "hip_height", "knee_deg",
-          "split", "auto_label", "auto_tags", "crash_s", "cause", "override", "override_tags", "override_cause"]
+          "split", "auto_label", "auto_tags", "crash_s", "cause", "override", "override_tags", "override_cause", "reviewer"]
 
 
 def load_labels(path: Path) -> dict:
@@ -96,7 +96,8 @@ def write_review_html(out_dir: Path, rows: dict):
         "<p>Fix wrong labels in labels.csv: <b>override</b> = success / fail / skip (not a flare); "
         "<b>override_cause</b> = the body part that made it crash, one of hips_low, left_leg_low, "
         "right_leg_low, left_knee_bent, right_knee_bent, legs_closed, arm_bent. "
-        "Attempts with override_cause are scored separately as human-checked blame.</p>" + "\n".join(items) + "</body></html>")
+        "Put who checked it in <b>reviewer</b> (e.g. your name, or claude). "
+        "Attempts with override_cause are scored separately as checked blame.</p>" + "\n".join(items) + "</body></html>")
 
 
 def video_source(video: Path) -> str:
@@ -186,7 +187,7 @@ def main(argv=None):
                  "crash_s": "" if fr.crash is None else f"{fr.crash / raw.fps:.2f}",
                  "cause": fr.cause or ""}
             if aid in old:
-                for col in ("override", "override_tags", "override_cause"):
+                for col in ("override", "override_tags", "override_cause", "reviewer"):
                     r[col] = old[aid].get(col, "")
             rows[aid] = r
             if video is not None and not args.no_sheets:

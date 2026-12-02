@@ -72,6 +72,7 @@ def load_cause_labels(dirs, ids, T=64):
                 rows.update({r["id"]: r for r in csv.DictReader(f)})
     cause, crash = np.full(len(ids), -1), np.full(len(ids), -1)
     human = np.zeros(len(ids), bool)
+    reviewer = np.array([""] * len(ids), dtype=object)
     for n, i in enumerate(ids):
         r = rows.get(i, {})
         lab = (r.get("override") or r.get("auto_label") or "").strip().lower()
@@ -80,8 +81,9 @@ def load_cause_labels(dirs, ids, T=64):
             s0, s1, cs = float(r["start_s"]), float(r["end_s"]), float(r["crash_s"])
             cause[n] = FAULT_GROUP[FAULTS.index(c)]  # body-part group; side is not learned
             human[n] = bool((r.get("override_cause") or "").strip())
+            reviewer[n] = (r.get("reviewer") or "unspecified").strip()
             crash[n] = int(round(np.clip((cs - s0) / max(1e-6, s1 - s0), 0, 1) * (T - 1)))
-    return cause, crash, human
+    return cause, crash, human, reviewer
 
 
 def auc(y, s):
@@ -234,7 +236,7 @@ def main(argv=None):
     Fl, M = load_frame_labels(args.dirs, ids, X.shape[1])
     print(f"{M.sum()} attempts have per-frame body-part fault labels")
     PF = np.full(Fl.shape, np.nan, np.float32)
-    cause, crash, human = load_cause_labels(args.dirs, ids, X.shape[1])
+    cause, crash, human, reviewer = load_cause_labels(args.dirs, ids, X.shape[1])
     PC = np.full((len(X), len(GROUPS)), np.nan, np.float32)
     print(f"{(cause >= 0).sum()} failed attempts have a crash-cause label")
 
@@ -264,9 +266,12 @@ def main(argv=None):
         metrics["cv_blame"] = evaluate_blame(cause[ok], PC[ok], PF[ok], crash[ok])
         print(json.dumps(metrics["cv_blame"], indent=1))
         if (ok & human).any():
-            metrics["cv_blame_human_checked"] = evaluate_blame(cause[ok & human], PC[ok & human],
-                                                               PF[ok & human], crash[ok & human])
-            print("human-checked:", json.dumps(metrics["cv_blame_human_checked"], indent=1))
+            # rows with override_cause were checked by eye (see the `reviewer` column:
+            # a person, or Claude looking at the frames around the crash)
+            metrics["cv_blame_checked"] = evaluate_blame(cause[ok & human], PC[ok & human],
+                                                         PF[ok & human], crash[ok & human])
+            metrics["cv_blame_checked"]["reviewers"] = sorted(set(reviewer[ok & human]))
+            print("checked by eye:", json.dumps(metrics["cv_blame_checked"], indent=1))
     print(json.dumps(metrics["cv"], indent=1))
 
     model = fit(X, C, Y, args.epochs, device=args.device, Fl=Fl, M=M, cause=cause)
