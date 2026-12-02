@@ -97,3 +97,12 @@ def test_style_tags():
     assert len(att) == 1
     assert "legs_closed" in att[0].tags and "bent_legs" in att[0].tags
     assert att[0].success  # style faults alone do not fail the attempt
+
+
+def test_detects_flare_with_merged_ankles():
+    # pose models often put both ankles on the raised leg (split ~ 0); still a flare
+    k, c, fps, (s, e) = track(n_cycles=3)
+    k[s:e, 16] = k[s:e, 15]
+    k[s:e, 14] = k[s:e, 13]
+    att, _ = find_attempts(k, c, fps)
+    assert len(att) == 1 and att[0].start <= s + 5 and att[0].end >= e - 5

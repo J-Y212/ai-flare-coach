@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -39,7 +40,9 @@ def load_dataset(dirs):
                 tags = [t in tags_s.split(";") for t in TAGS]
                 X.append(z["tensor"]), C.append(z["conf"])
                 Y.append([lab == "success"] + tags)
-                G.append(r["video"]), ids.append(r["id"])
+                # BRACE clips are named brace_<youtube id>_<start>-<end>_<move>: group by the
+                # YouTube video so clips of one dancer/battle never straddle train and test.
+                G.append(re.sub(r"^(brace_.+?)_\d+-\d+_\w+$", r"\1", r["video"])), ids.append(r["id"])
     return (np.array(X, np.float32), np.array(C, np.float32), np.array(Y, np.float32),
             np.array(G), ids)
 

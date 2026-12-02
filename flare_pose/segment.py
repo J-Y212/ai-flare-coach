@@ -42,11 +42,13 @@ L_HIP, R_HIP, L_KNE, R_KNE, L_ANK, R_ANK = 11, 12, 13, 14, 15, 16
 @dataclass
 class SegmentRules:
     hand_floor: float = 0.45     # a wrist within this many torso lengths of the floor
-    feet_up: float = 0.4         # both ankles at least this high
+    feet_up: float = 0.15        # both ankles at least this high (low: side views, sweeping leg)
+    leg_up: float = 0.6          # ...or one ankle this high instead of the split test (the pose
+                                 # model often puts both ankles on the raised leg, split ~ 0)
     head_up: float = 0.35        # nose / shoulders at least this high
     split: float = 0.7           # ankle distance for "legs apart" in the posture test
     min_len_s: float = 0.6       # shortest run kept as an attempt
-    merge_gap_s: float = 0.35    # join runs separated by less than this
+    merge_gap_s: float = 0.6     # join runs separated by less than this
     pad_s: float = 0.4           # context added before/after (entry and exit)
     floor_win_s: float = 2.0     # window for the running floor estimate
     min_cycles: float = 0.75     # at least this much leg swing to count as an attempt
@@ -144,6 +146,7 @@ def frame_features(k, fps, rules: SegmentRules = SegmentRules()):
         torso_px=s,
         hand_h=np.fmin(h(k[:, L_WRI, 1]), h(k[:, R_WRI, 1])),
         feet_h=np.fmin(h(k[:, L_ANK, 1]), h(k[:, R_ANK, 1])),
+        feet_hi=np.fmax(h(k[:, L_ANK, 1]), h(k[:, R_ANK, 1])),
         head_h=np.fmin(h(k[:, NOSE, 1]), h(sho[:, 1])),
         hip_h=h(hip[:, 1]),
         split=np.linalg.norm(k[:, L_ANK] - k[:, R_ANK], axis=-1) / s,
@@ -184,7 +187,8 @@ def find_attempts(kpts, conf, fps, seg: SegmentRules = SegmentRules(),
     f = frame_features(k, fps, seg)
     with np.errstate(invalid="ignore"):
         posture = ((f["hand_h"] < seg.hand_floor) & (f["feet_h"] > seg.feet_up)
-                   & (f["head_h"] > seg.head_up) & (f["split"] > seg.split))
+                   & (f["head_h"] > seg.head_up)
+                   & ((f["split"] > seg.split) | (f["feet_hi"] > seg.leg_up)))
     # majority filter over ~0.2 s to remove single-frame flicker
     w = max(1, int(0.2 * fps))
     posture = np.convolve(posture.astype(float), np.ones(w) / w, mode="same") > 0.5
