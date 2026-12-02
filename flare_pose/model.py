@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from .faults import FAULTS
+from .faults import FAULTS, GROUPS
 from .segment import TAGS
 from .skeleton import FLIP_PERM
 
@@ -64,10 +64,11 @@ class FlareCoachNet(nn.Module):
                                  block(width, width, 4), block(width, width, 8))
         self.head = nn.Linear(2 * width, 1 + n_tags)
         self.frame_head = nn.Conv1d(width, n_faults, 1)
-        # which body part caused the crash (softmax over FAULTS), for failed attempts
+        # which body part caused the crash (softmax over faults.GROUPS), for failed attempts;
+        # the side (left/right) is then taken from the per-frame measurements
         self.cause_attn = nn.Conv1d(width, 1, 1)
         self.cause_head = nn.Sequential(nn.Linear(4 * width, width), nn.GELU(), nn.Dropout(dropout),
-                                        nn.Linear(width, n_faults))
+                                        nn.Linear(width, len(GROUPS)))
 
     def forward_all(self, x, return_cause=False):  # x: (B, 85, T)
         h = self.net(x)

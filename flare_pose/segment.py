@@ -52,8 +52,8 @@ class SegmentRules:
     pad_s: float = 0.4           # context added before/after (entry and exit)
     floor_win_s: float = 2.0     # window for the running floor estimate
     min_cycles: float = 0.75     # at least this much leg swing to count as an attempt
-    cut_jump: float = 1.5        # mid-hip jump (torso lengths) between frames that marks a scene cut
-    cut_scale: float = 1.6       # ...or a sudden change of torso size by this factor
+    cut_jump: float = 2.5        # mid-hip jump (torso lengths) between frames that marks a scene cut
+    cut_scale: float = 3.0       # ...or a sudden change of body size by this factor
 
 
 @dataclass
@@ -184,27 +184,42 @@ def count_cycles(x, fps, min_amp=0.3):
     return (flips + 1) / 2.0 if state != 0 else 0.0
 
 
-def scene_cuts(kpts, conf, rules: SegmentRules = SegmentRules(), conf_thr=0.3):
+def scene_cuts(kpts, conf, rules: SegmentRules = SegmentRules(), conf_thr=0.3, fps=15.0):
     """Bool (T,) True at frame t when t starts a new shot (edited videos).
 
-    Detected from the pose alone: the dancer's hips teleport, or their size
-    jumps, between consecutive frames, or the person appears/disappears.
+    Detected from the pose alone: between consecutive frames the dancer's hips
+    teleport by more than `cut_jump` body sizes, or the body size changes by more
+    than `cut_scale` times. Body size is a robust one (90th percentile of the torso
+    over ~1 s on each side), because the torso itself foreshortens a lot when it
+    spins. Pass `video_cuts` to find_attempts for pixel-based cuts instead.
     """
     k = np.asarray(kpts, float).copy()
     k[np.asarray(conf) < conf_thr] = np.nan
-    hip = np.nanmean(k[:, [L_HIP, R_HIP]], axis=1) if len(k) else np.zeros((0, 2))
-    sho = np.nanmean(k[:, [L_SHO, R_SHO]], axis=1) if len(k) else np.zeros((0, 2))
+    T = len(k)
+    cut = np.zeros(T, bool)
+    if T < 3:
+        return cut
+    with np.errstate(invalid="ignore"):
+        hip = np.nanmean(k[:, [L_HIP, R_HIP]], axis=1)
+        sho = np.nanmean(k[:, [L_SHO, R_SHO]], axis=1)
     torso = np.linalg.norm(sho - hip, axis=-1)
-    cut = np.zeros(len(k), bool)
+    w = max(3, int(fps))
+
+    def p90(v):
+        v = v[np.isfinite(v)]
+        return np.percentile(v, 90) if len(v) else np.nan
+
+    size_before = np.array([p90(torso[max(0, t - w):t]) for t in range(T)])  # frames before t
+    size_after = np.array([p90(torso[t:t + w]) for t in range(T)])           # frames from t on
     with np.errstate(invalid="ignore", divide="ignore"):
-        ref = np.fmax(torso[1:], torso[:-1])
+        ref = np.fmax(size_before[1:], size_after[1:])
         jump = np.linalg.norm(hip[1:] - hip[:-1], axis=-1) / ref
-        ratio = np.fmax(torso[1:], torso[:-1]) / np.fmin(torso[1:], torso[:-1])
+        ratio = np.fmax(size_before[1:], size_after[1:]) / np.fmin(size_before[1:], size_after[1:])
+        ratio = np.nan_to_num(ratio, nan=1.0)
         cut[1:] = (jump > rules.cut_jump) | (ratio > rules.cut_scale)
-    seen = np.isfinite(hip[:, 0])
-    gap = np.zeros(len(k), bool)
-    gap[1:] = seen[1:] & ~seen[:-1]          # person reappears after missing frames
-    return cut | gap
+    # keep only the first frame of each run of flagged frames
+    cut[1:] &= ~cut[:-1]
+    return cut
 
 
 def find_attempts(kpts, conf, fps, seg: SegmentRules = SegmentRules(),
@@ -221,7 +236,7 @@ def find_attempts(kpts, conf, fps, seg: SegmentRules = SegmentRules(),
     posture = np.convolve(posture.astype(float), np.ones(w) / w, mode="same") > 0.5
 
     # never let an attempt run across a scene cut in edited videos
-    cuts = scene_cuts(kpts, conf, seg, conf_thr)
+    cuts = scene_cuts(kpts, conf, seg, conf_thr, fps)
     cut_at = np.where(cuts)[0]
     pieces = []
     for s, e in _runs(posture):

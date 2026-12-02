@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from .model import FlareCoachNet, augment, features
-from .faults import FAULT_FLIP, FAULTS
+from .faults import FAULT_FLIP, FAULT_GROUP, FAULTS, GROUPS
 from .segment import TAGS
 
 
@@ -71,15 +71,17 @@ def load_cause_labels(dirs, ids, T=64):
             with open(p, newline="") as f:
                 rows.update({r["id"]: r for r in csv.DictReader(f)})
     cause, crash = np.full(len(ids), -1), np.full(len(ids), -1)
+    human = np.zeros(len(ids), bool)
     for n, i in enumerate(ids):
         r = rows.get(i, {})
         lab = (r.get("override") or r.get("auto_label") or "").strip().lower()
         c = (r.get("override_cause") or r.get("cause") or "").strip()
         if lab == "fail" and c in FAULTS and r.get("crash_s"):
             s0, s1, cs = float(r["start_s"]), float(r["end_s"]), float(r["crash_s"])
-            cause[n] = FAULTS.index(c)
+            cause[n] = FAULT_GROUP[FAULTS.index(c)]  # body-part group; side is not learned
+            human[n] = bool((r.get("override_cause") or "").strip())
             crash[n] = int(round(np.clip((cs - s0) / max(1e-6, s1 - s0), 0, 1) * (T - 1)))
-    return cause, crash
+    return cause, crash, human
 
 
 def auc(y, s):
@@ -111,12 +113,10 @@ def fit(X, C, Y, epochs=60, lr=2e-3, seed=0, device="cpu", Fl=None, M=None, fram
         Fl = None
     cw = None
     if cause is not None and (cause >= 0).any():
-        # balanced class weights (rare causes count as much as common ones);
-        # flips mirror left/right, so pool counts over mirrored pairs
-        cnt = np.bincount(cause[cause >= 0], minlength=len(FAULTS)).astype(float)
-        cnt = (cnt + cnt[FAULT_FLIP]) / 2 + 1
-        cw = torch.tensor((cnt.sum() / cnt) / (cnt.sum() / cnt).mean(), dtype=torch.float32,
-                          device=device)
+        # mild class weighting (inverse square root of frequency)
+        cnt = np.bincount(cause[cause >= 0], minlength=len(GROUPS)).astype(float) + 1
+        w = 1 / np.sqrt(cnt)
+        cw = torch.tensor(w / w.mean(), dtype=torch.float32, device=device)
     n, bs = len(X), 32
     for _ in range(epochs):
         model.train()
@@ -131,8 +131,7 @@ def fit(X, C, Y, epochs=60, lr=2e-3, seed=0, device="cpu", Fl=None, M=None, fram
             clip, frame, cause_logits = model.forward_all(xb, return_cause=True)
             loss = F.binary_cross_entropy_with_logits(clip, yb, pos_weight=pos_weight)
             if cw is not None:
-                cb = np.array([cause[i] if not a[2] or cause[i] < 0 else FAULT_FLIP[cause[i]]
-                               for i, a in zip(b, aug)])
+                cb = np.array([cause[i] for i in b])  # groups are side-free: flips don't change them
                 has = cb >= 0
                 if has.any():
                     loss = loss + cause_weight * F.cross_entropy(
@@ -173,17 +172,19 @@ def evaluate_frames(Fl, PF):
     return m
 
 
-def window_blame(PF, crash, fps64=None, lookback=8):
-    """Blame from per-frame probabilities: most probable fault in the steps before the crash."""
-    out = np.zeros((len(PF), PF.shape[-1]))
+def window_blame(PF, crash, lookback=8):
+    """Blame group from per-frame probabilities: most probable group just before the crash."""
+    out = np.zeros((len(PF), len(GROUPS)))
     for n, (pf, c) in enumerate(zip(PF, crash)):
         c = int(c) if c >= 0 else len(pf) - 1
-        out[n] = pf[max(0, c - lookback):c + 1].mean(0)
+        w = pf[max(0, c - lookback):c + 1].mean(0)
+        for j, g in enumerate(FAULT_GROUP):
+            out[n, g] = max(out[n, g], w[j])
     return out / np.clip(out.sum(-1, keepdims=True), 1e-9, None)
 
 
 def evaluate_blame(cause, PC, PF, crash):
-    """Crash-cause metrics on failed attempts that have a cause label."""
+    """Crash-cause (body-part group) metrics on failed attempts that have a cause label."""
     ok = cause >= 0
     if not ok.any():
         return {}
@@ -191,18 +192,15 @@ def evaluate_blame(cause, PC, PF, crash):
     pw = window_blame(PF[ok], crash[ok])
     comb = pc * pw
     top2 = np.argsort(-pc, -1)[:, :2]
-    side = lambda a: np.array([FAULTS[i].replace("left_", "").replace("right_", "") for i in a])
-    m = {"blame_n": int(ok.sum()),
-         "blame_accuracy": float((pc.argmax(-1) == y).mean()),
-         "blame_top2_accuracy": float((top2 == y[:, None]).any(-1).mean()),
-         "blame_body_part_accuracy_ignoring_side": float((side(pc.argmax(-1)) == side(y)).mean()),
-         "blame_accuracy_from_frame_head": float((pw.argmax(-1) == y).mean()),
-         "blame_accuracy_combined": float((comb.argmax(-1) == y).mean()),
-         "blame_majority_baseline": float(np.bincount(y).max() / len(y)),
-         "blame_label_counts": {FAULTS[i]: int(c) for i, c in enumerate(np.bincount(y, minlength=len(FAULTS)))},
-         "blame_recall_per_cause": {FAULTS[i]: float((pc.argmax(-1)[y == i] == i).mean())
-                                    for i in range(len(FAULTS)) if (y == i).any()}}
-    return m
+    return {"blame_n": int(ok.sum()), "blame_classes": GROUPS,
+            "blame_accuracy": float((pc.argmax(-1) == y).mean()),
+            "blame_top2_accuracy": float((top2 == y[:, None]).any(-1).mean()),
+            "blame_accuracy_from_frame_head": float((pw.argmax(-1) == y).mean()),
+            "blame_accuracy_combined": float((comb.argmax(-1) == y).mean()),
+            "blame_majority_baseline": float(np.bincount(y).max() / len(y)),
+            "blame_label_counts": {GROUPS[i]: int(c) for i, c in enumerate(np.bincount(y, minlength=len(GROUPS)))},
+            "blame_recall_per_cause": {GROUPS[i]: float((pc.argmax(-1)[y == i] == i).mean())
+                                       for i in range(len(GROUPS)) if (y == i).any()}}
 
 
 def evaluate(Y, P):
@@ -236,8 +234,8 @@ def main(argv=None):
     Fl, M = load_frame_labels(args.dirs, ids, X.shape[1])
     print(f"{M.sum()} attempts have per-frame body-part fault labels")
     PF = np.full(Fl.shape, np.nan, np.float32)
-    cause, crash = load_cause_labels(args.dirs, ids, X.shape[1])
-    PC = np.full((len(X), len(FAULTS)), np.nan, np.float32)
+    cause, crash, human = load_cause_labels(args.dirs, ids, X.shape[1])
+    PC = np.full((len(X), len(GROUPS)), np.nan, np.float32)
     print(f"{(cause >= 0).sum()} failed attempts have a crash-cause label")
 
     vids = np.array(sorted(set(G)))
@@ -265,6 +263,10 @@ def main(argv=None):
     if ok.any():
         metrics["cv_blame"] = evaluate_blame(cause[ok], PC[ok], PF[ok], crash[ok])
         print(json.dumps(metrics["cv_blame"], indent=1))
+        if (ok & human).any():
+            metrics["cv_blame_human_checked"] = evaluate_blame(cause[ok & human], PC[ok & human],
+                                                               PF[ok & human], crash[ok & human])
+            print("human-checked:", json.dumps(metrics["cv_blame_human_checked"], indent=1))
     print(json.dumps(metrics["cv"], indent=1))
 
     model = fit(X, C, Y, args.epochs, device=args.device, Fl=Fl, M=M, cause=cause)
@@ -276,9 +278,9 @@ def main(argv=None):
                    + ["label_cause", "pred_cause", "p_pred_cause"])
         for i in range(len(ids)):
             pc = PC[i]
-            pred = FAULTS[int(np.nanargmax(pc))] if np.isfinite(pc).all() else ""
+            pred = GROUPS[int(np.nanargmax(pc))] if np.isfinite(pc).all() else ""
             w.writerow([ids[i], G[i], int(Y[i, 0])] + [f"{v:.3f}" for v in P[i]]
-                       + [FAULTS[cause[i]] if cause[i] >= 0 else "", pred,
+                       + [GROUPS[cause[i]] if cause[i] >= 0 else "", pred,
                           f"{np.nanmax(pc):.3f}" if pred else ""])
     print(f"saved {out / 'coach.pt'}")
 

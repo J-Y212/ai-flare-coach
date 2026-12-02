@@ -29,7 +29,7 @@ from .faults import FAULTS, analyse_attempt, per_frame, resample_bool
 from .segment import TAGS, LabelRules, SegmentRules, clean_track, find_attempts
 
 FIELDS = ["id", "video", "source", "start_s", "end_s", "rotations", "hip_height", "knee_deg",
-          "split", "auto_label", "auto_tags", "crash_s", "cause", "override", "override_tags"]
+          "split", "auto_label", "auto_tags", "crash_s", "cause", "override", "override_tags", "override_cause"]
 
 
 def load_labels(path: Path) -> dict:
@@ -93,8 +93,10 @@ def write_review_html(out_dir: Path, rows: dict):
             f'<img src="{img}" style="max-width:100%" loading="lazy"></div>')
     (out_dir / "review.html").write_text(
         "<html><body style='font-family:sans-serif'><h2>Auto-detected flare attempts</h2>"
-        "<p>Fix wrong labels in labels.csv (override column: success / fail; "
-        "or 'skip' if it is not a flare).</p>" + "\n".join(items) + "</body></html>")
+        "<p>Fix wrong labels in labels.csv: <b>override</b> = success / fail / skip (not a flare); "
+        "<b>override_cause</b> = the body part that made it crash, one of hips_low, left_leg_low, "
+        "right_leg_low, left_knee_bent, right_knee_bent, legs_closed, arm_bent. "
+        "Attempts with override_cause are scored separately as human-checked blame.</p>" + "\n".join(items) + "</body></html>")
 
 
 def video_source(video: Path) -> str:
@@ -184,7 +186,8 @@ def main(argv=None):
                  "crash_s": "" if fr.crash is None else f"{fr.crash / raw.fps:.2f}",
                  "cause": fr.cause or ""}
             if aid in old:
-                r["override"], r["override_tags"] = old[aid].get("override", ""), old[aid].get("override_tags", "")
+                for col in ("override", "override_tags", "override_cause"):
+                    r[col] = old[aid].get(col, "")
             rows[aid] = r
             if video is not None and not args.no_sheets:
                 contact_sheet(video, raw, a.start, a.end, out / "review" / f"{aid}.jpg", src_step=step)

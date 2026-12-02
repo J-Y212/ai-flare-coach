@@ -33,6 +33,16 @@ L_ELB, R_ELB = 7, 8
 FAULTS = ["hips_low", "left_leg_low", "right_leg_low", "left_knee_bent", "right_knee_bent",
           "legs_closed", "arm_bent"]
 
+# Body-part groups for blame: the model picks the group, the side comes from the
+# measurements (which leg / knee is actually lower / more bent).
+GROUPS = ["hips_low", "leg_low", "knee_bent", "legs_closed", "arm_bent"]
+FAULT_GROUP = [0, 1, 1, 2, 2, 3, 4]
+
+
+def group_of(fault):
+    return GROUPS[FAULT_GROUP[FAULTS.index(fault)]]
+
+
 # index permutation of FAULTS under a left/right mirror (for flip augmentation)
 FAULT_FLIP = [0, 2, 1, 4, 3, 5, 6]
 
@@ -71,11 +81,15 @@ FAULT_TIPS = {
 class FaultRules:
     hip_low: float = 0.8
     leg_low: float = 0.5
-    knee_deg: float = 140.0
+    knee_deg: float = 125.0      # inverted-pose knee angles are noisy; only clear bends count
     split: float = 0.8
     elbow_deg: float = 140.0  # support elbow
     floor_touch: float = 0.25    # hips / knee this close to the floor = crash
     lookback_s: float = 0.6
+    # How likely each fault is to *end* a flare (coaching prior): a collapsing arm,
+    # dropping hips or legs dragging low stop the rotation; bent knees or a narrow
+    # split mostly cost style and momentum. Order follows FAULTS.
+    crash_weight: tuple = (1.0, 1.0, 1.0, 0.5, 0.5, 0.7, 1.0)
     min_fault_s: float = 0.15    # ignore faults shorter than this (pose jitter)
 
 
@@ -200,6 +214,8 @@ def analyse_attempt(kpts, conf, fps, start, end, success: bool, rules: FaultRule
         score = (win.mean(0) - base) + 0.5 * sev_w
         if not (win.any(0) & (score > 0)).any():
             score = win.mean(0) + 0.5 * sev_w
+        cw = np.asarray(rules.crash_weight)
+        score = np.where(score > 0, score * cw, score / cw)
         score = np.where(win.any(0), score, -np.inf)
         j = int(np.argmax(score))
         rep.cause = FAULTS[j]
