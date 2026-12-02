@@ -22,7 +22,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .faults import FAULT_TEXT, FAULT_TIPS, FAULTS, analyse_attempt, per_frame
+from .faults import (FAULT_GROUP, FAULT_TEXT, FAULT_TIPS, FAULTS, GROUPS, analyse_attempt,
+                     per_frame)
 from .segment import clean_track, find_attempts
 
 TIPS = {
@@ -89,10 +90,17 @@ def coach(raw, model_path=None, device="cpu"):
                 lb = max(0, fr.crash - fr.start - int(0.6 * raw.fps))
                 win = per[lb:fr.crash - fr.start + 1]
                 if len(win):
-                    # blame = cause head x per-frame evidence just before the crash
+                    # blame = cause head (body-part group) x per-frame evidence just before
+                    # the crash; the side within the group comes from the per-frame evidence
                     w = win.mean(0) / max(1e-9, win.mean(0).sum())
-                    j = int(np.argmax(w * cpro if cpro is not None else w))
-                    fr.cause_conf = float((w * cpro / (w * cpro).sum())[j]) if cpro is not None else float(w[j])
+                    wg = np.zeros(len(GROUPS))
+                    for jj, g in enumerate(FAULT_GROUP):
+                        wg[g] = max(wg[g], w[jj])
+                    sg = wg * cpro if cpro is not None else wg
+                    g = int(np.argmax(sg))
+                    members = [jj for jj, gg in enumerate(FAULT_GROUP) if gg == g]
+                    j = max(members, key=lambda jj: w[jj])
+                    fr.cause_conf = float(sg[g] / max(1e-9, sg.sum()))
                     fr.cause = FAULTS[j]
                     t = fr.crash - fr.start
                     tw = np.where(per[lb:fr.crash - fr.start + 1, j] > 0.5)[0]
