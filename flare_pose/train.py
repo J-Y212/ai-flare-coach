@@ -62,6 +62,26 @@ def load_frame_labels(dirs, ids, T=64):
     return Fl, M
 
 
+def load_cause_labels(dirs, ids, T=64):
+    """Crash cause (index into FAULTS, -1 = none) and crash position on the T-step grid (-1 = none)."""
+    rows = {}
+    for d in map(Path, dirs):
+        p = d / "labels.csv"
+        if p.exists():
+            with open(p, newline="") as f:
+                rows.update({r["id"]: r for r in csv.DictReader(f)})
+    cause, crash = np.full(len(ids), -1), np.full(len(ids), -1)
+    for n, i in enumerate(ids):
+        r = rows.get(i, {})
+        lab = (r.get("override") or r.get("auto_label") or "").strip().lower()
+        c = (r.get("override_cause") or r.get("cause") or "").strip()
+        if lab == "fail" and c in FAULTS and r.get("crash_s"):
+            s0, s1, cs = float(r["start_s"]), float(r["end_s"]), float(r["crash_s"])
+            cause[n] = FAULTS.index(c)
+            crash[n] = int(round(np.clip((cs - s0) / max(1e-6, s1 - s0), 0, 1) * (T - 1)))
+    return cause, crash
+
+
 def auc(y, s):
     y, s = np.asarray(y, bool), np.asarray(s, float)
     if y.all() or (~y).all():
@@ -75,7 +95,8 @@ def f1(y, p):
     return float(2 * tp / (y.sum() + p.sum())) if (y.sum() + p.sum()) else float("nan")
 
 
-def fit(X, C, Y, epochs=60, lr=2e-3, seed=0, device="cpu", Fl=None, M=None, frame_weight=1.0):
+def fit(X, C, Y, epochs=60, lr=2e-3, seed=0, device="cpu", Fl=None, M=None, frame_weight=1.0,
+        cause=None, cause_weight=1.0):
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     model = FlareCoachNet().to(device)
@@ -88,6 +109,14 @@ def fit(X, C, Y, epochs=60, lr=2e-3, seed=0, device="cpu", Fl=None, M=None, fram
         fpos = torch.tensor((1 - fp) / fp, dtype=torch.float32, device=device).clamp(max=10)
     else:
         Fl = None
+    cw = None
+    if cause is not None and (cause >= 0).any():
+        # balanced class weights (rare causes count as much as common ones);
+        # flips mirror left/right, so pool counts over mirrored pairs
+        cnt = np.bincount(cause[cause >= 0], minlength=len(FAULTS)).astype(float)
+        cnt = (cnt + cnt[FAULT_FLIP]) / 2 + 1
+        cw = torch.tensor((cnt.sum() / cnt) / (cnt.sum() / cnt).mean(), dtype=torch.float32,
+                          device=device)
     n, bs = len(X), 32
     for _ in range(epochs):
         model.train()
@@ -99,8 +128,16 @@ def fit(X, C, Y, epochs=60, lr=2e-3, seed=0, device="cpu", Fl=None, M=None, fram
                 Fb = np.stack([np.roll(Fl[i][:, FAULT_FLIP] if a[2] else Fl[i], a[3], 0)
                                for i, a in zip(b, aug)])
             yb = torch.tensor(Y[b], device=device)
-            clip, frame = model.forward_all(xb)
+            clip, frame, cause_logits = model.forward_all(xb, return_cause=True)
             loss = F.binary_cross_entropy_with_logits(clip, yb, pos_weight=pos_weight)
+            if cw is not None:
+                cb = np.array([cause[i] if not a[2] or cause[i] < 0 else FAULT_FLIP[cause[i]]
+                               for i, a in zip(b, aug)])
+                has = cb >= 0
+                if has.any():
+                    loss = loss + cause_weight * F.cross_entropy(
+                        cause_logits[torch.tensor(has, device=device)],
+                        torch.tensor(cb[has], device=device), weight=cw, label_smoothing=0.05)
             if Fl is not None and M[b].any():
                 # per-frame body-part fault labels (only attempts that have them)
                 fb = torch.tensor(Fb[M[b]], device=device)
@@ -117,22 +154,54 @@ def fit(X, C, Y, epochs=60, lr=2e-3, seed=0, device="cpu", Fl=None, M=None, fram
 def predict(model, X, C, device="cpu", frames=False):
     model.eval()
     xb = torch.tensor(np.stack([features(x, c) for x, c in zip(X, C)]), device=device)
-    clip, frame = model.forward_all(xb)
+    clip, frame, cause = model.forward_all(xb, return_cause=True)
     if frames:
-        return torch.sigmoid(clip).cpu().numpy(), torch.sigmoid(frame).cpu().numpy()
+        return (torch.sigmoid(clip).cpu().numpy(), torch.sigmoid(frame).cpu().numpy(),
+                torch.softmax(cause, -1).cpu().numpy())
     return torch.sigmoid(clip).cpu().numpy()
 
 
 def evaluate_frames(Fl, PF):
-    """Per-frame F1 per body-part fault, and how often the most-active predicted fault
-    matches the most-active labelled one (blame accuracy)."""
+    """Per-frame F1 per body-part fault."""
     m = {}
     for j, name in enumerate(FAULTS):
         m[f"frame_f1_{name}"] = f1(Fl[..., j] > 0.5, PF[..., j] > 0.5)
+    # how often the fault active longest over the whole attempt matches (not crash blame)
     has = Fl.sum(1).max(-1) > 0
     if has.any():
-        m["blame_accuracy"] = float((Fl[has].sum(1).argmax(-1) == PF[has].sum(1).argmax(-1)).mean())
-        m["blame_n"] = int(has.sum())
+        m["dominant_fault_agreement"] = float((Fl[has].sum(1).argmax(-1) == PF[has].sum(1).argmax(-1)).mean())
+    return m
+
+
+def window_blame(PF, crash, fps64=None, lookback=8):
+    """Blame from per-frame probabilities: most probable fault in the steps before the crash."""
+    out = np.zeros((len(PF), PF.shape[-1]))
+    for n, (pf, c) in enumerate(zip(PF, crash)):
+        c = int(c) if c >= 0 else len(pf) - 1
+        out[n] = pf[max(0, c - lookback):c + 1].mean(0)
+    return out / np.clip(out.sum(-1, keepdims=True), 1e-9, None)
+
+
+def evaluate_blame(cause, PC, PF, crash):
+    """Crash-cause metrics on failed attempts that have a cause label."""
+    ok = cause >= 0
+    if not ok.any():
+        return {}
+    y, pc = cause[ok], PC[ok]
+    pw = window_blame(PF[ok], crash[ok])
+    comb = pc * pw
+    top2 = np.argsort(-pc, -1)[:, :2]
+    side = lambda a: np.array([FAULTS[i].replace("left_", "").replace("right_", "") for i in a])
+    m = {"blame_n": int(ok.sum()),
+         "blame_accuracy": float((pc.argmax(-1) == y).mean()),
+         "blame_top2_accuracy": float((top2 == y[:, None]).any(-1).mean()),
+         "blame_body_part_accuracy_ignoring_side": float((side(pc.argmax(-1)) == side(y)).mean()),
+         "blame_accuracy_from_frame_head": float((pw.argmax(-1) == y).mean()),
+         "blame_accuracy_combined": float((comb.argmax(-1) == y).mean()),
+         "blame_majority_baseline": float(np.bincount(y).max() / len(y)),
+         "blame_label_counts": {FAULTS[i]: int(c) for i, c in enumerate(np.bincount(y, minlength=len(FAULTS)))},
+         "blame_recall_per_cause": {FAULTS[i]: float((pc.argmax(-1)[y == i] == i).mean())
+                                    for i in range(len(FAULTS)) if (y == i).any()}}
     return m
 
 
@@ -167,6 +236,9 @@ def main(argv=None):
     Fl, M = load_frame_labels(args.dirs, ids, X.shape[1])
     print(f"{M.sum()} attempts have per-frame body-part fault labels")
     PF = np.full(Fl.shape, np.nan, np.float32)
+    cause, crash = load_cause_labels(args.dirs, ids, X.shape[1])
+    PC = np.full((len(X), len(FAULTS)), np.nan, np.float32)
+    print(f"{(cause >= 0).sum()} failed attempts have a crash-cause label")
 
     vids = np.array(sorted(set(G)))
     rng = np.random.default_rng(0)
@@ -179,8 +251,8 @@ def main(argv=None):
             if te.all() or not te.any():
                 continue
             model = fit(X[~te], C[~te], Y[~te], args.epochs, device=args.device, seed=f,
-                        Fl=Fl[~te], M=M[~te])
-            P[te], PF[te] = predict(model, X[te], C[te], args.device, frames=True)
+                        Fl=Fl[~te], M=M[~te], cause=cause[~te])
+            P[te], PF[te], PC[te] = predict(model, X[te], C[te], args.device, frames=True)
             print(f"fold {f}: {te.sum()} test attempts, "
                   f"acc {((P[te, 0] > .5) == (Y[te, 0] > .5)).mean():.2f}")
     ok = ~np.isnan(P[:, 0])
@@ -190,16 +262,24 @@ def main(argv=None):
     if okf.any():
         metrics["cv_frames"] = evaluate_frames(Fl[okf], PF[okf])
         print(json.dumps(metrics["cv_frames"], indent=1))
+    if ok.any():
+        metrics["cv_blame"] = evaluate_blame(cause[ok], PC[ok], PF[ok], crash[ok])
+        print(json.dumps(metrics["cv_blame"], indent=1))
     print(json.dumps(metrics["cv"], indent=1))
 
-    model = fit(X, C, Y, args.epochs, device=args.device, Fl=Fl, M=M)
+    model = fit(X, C, Y, args.epochs, device=args.device, Fl=Fl, M=M, cause=cause)
     torch.save({"state_dict": model.state_dict(), "tags": TAGS, "faults": FAULTS}, out / "coach.pt")
     (out / "metrics.json").write_text(json.dumps(metrics, indent=1))
     with open(out / "cv_predictions.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["id", "video", "label_success", "p_success"] + [f"p_{t}" for t in TAGS])
+        w.writerow(["id", "video", "label_success", "p_success"] + [f"p_{t}" for t in TAGS]
+                   + ["label_cause", "pred_cause", "p_pred_cause"])
         for i in range(len(ids)):
-            w.writerow([ids[i], G[i], int(Y[i, 0])] + [f"{v:.3f}" for v in P[i]])
+            pc = PC[i]
+            pred = FAULTS[int(np.nanargmax(pc))] if np.isfinite(pc).all() else ""
+            w.writerow([ids[i], G[i], int(Y[i, 0])] + [f"{v:.3f}" for v in P[i]]
+                       + [FAULTS[cause[i]] if cause[i] >= 0 else "", pred,
+                          f"{np.nanmax(pc):.3f}" if pred else ""])
     print(f"saved {out / 'coach.pt'}")
 
 

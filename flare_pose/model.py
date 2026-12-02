@@ -64,12 +64,23 @@ class FlareCoachNet(nn.Module):
                                  block(width, width, 4), block(width, width, 8))
         self.head = nn.Linear(2 * width, 1 + n_tags)
         self.frame_head = nn.Conv1d(width, n_faults, 1)
+        # which body part caused the crash (softmax over FAULTS), for failed attempts
+        self.cause_attn = nn.Conv1d(width, 1, 1)
+        self.cause_head = nn.Sequential(nn.Linear(4 * width, width), nn.GELU(), nn.Dropout(dropout),
+                                        nn.Linear(width, n_faults))
 
-    def forward_all(self, x):  # x: (B, 85, T)
+    def forward_all(self, x, return_cause=False):  # x: (B, 85, T)
         h = self.net(x)
-        clip = self.head(torch.cat([h.mean(-1), h.amax(-1)], -1))  # (B, 1 + n_tags)
+        g = torch.cat([h.mean(-1), h.amax(-1)], -1)
+        clip = self.head(g)                                         # (B, 1 + n_tags)
         frame = self.frame_head(h).transpose(1, 2)                  # (B, T, n_faults)
-        return clip, frame
+        if not return_cause:
+            return clip, frame
+        # attention pooling lets the head focus on the moments around the crash
+        a = torch.softmax(self.cause_attn(h), dim=-1)               # (B, 1, T)
+        focus = (h * a).sum(-1)                                     # (B, width)
+        cause = self.cause_head(torch.cat([g, focus, (h * a).amax(-1)], -1))
+        return clip, frame, cause
 
     def forward(self, x):
         return self.forward_all(x)[0]

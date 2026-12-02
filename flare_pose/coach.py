@@ -37,7 +37,8 @@ def _load_model(path, device):
     from .model import FlareCoachNet
     ck = torch.load(path, map_location=device)
     net = FlareCoachNet().to(device)
-    net.load_state_dict(ck["state_dict"])
+    missing, _ = net.load_state_dict(ck["state_dict"], strict=False)
+    net.has_cause_head = not any(k.startswith("cause_") for k in missing)
     net.eval()
     return net
 
@@ -51,13 +52,14 @@ def _frame_probs(net, raw, a, device):
     res = keypoints_to_tensor(raw.kpts[a.start:a.end], raw.conf[a.start:a.end], raw.fps)
     with torch.no_grad():
         x = torch.tensor(features(res["tensor"], res["conf"])[None], device=device)
-        clip, frame = net.forward_all(x)
+        clip, frame, cause = net.forward_all(x, return_cause=True)
+    cause = torch.softmax(cause, -1)[0].cpu().numpy() if getattr(net, "has_cause_head", False) else None
     clip = torch.sigmoid(clip)[0].cpu().numpy()
     frame = torch.sigmoid(frame)[0].cpu().numpy()  # (64, F)
     L = a.end - a.start
     src = np.linspace(0, len(frame) - 1, L)
     per = np.stack([np.interp(src, np.arange(len(frame)), frame[:, j]) for j in range(frame.shape[1])], 1)
-    return clip, per
+    return clip, per, cause
 
 
 def _intervals(mask, start, fps):
@@ -73,10 +75,10 @@ def coach(raw, model_path=None, device="cpu"):
     cache = per_frame(clean_track(raw.kpts, raw.conf), raw.fps) if attempts else None
     report, freps, probs = [], [], []
     for a in attempts:
-        clip = per = None
+        clip = per = cpro = None
         success = a.success
         if net is not None:
-            clip, per = _frame_probs(net, raw, a, device)
+            clip, per, cpro = _frame_probs(net, raw, a, device)
             success = bool(clip[0] > 0.5)
         fr = analyse_attempt(raw.kpts, raw.conf, raw.fps, a.start, a.end, success, cache=cache)
         if per is not None:
@@ -86,9 +88,14 @@ def coach(raw, model_path=None, device="cpu"):
                 lb = max(0, fr.crash - fr.start - int(0.6 * raw.fps))
                 win = per[lb:fr.crash - fr.start + 1]
                 if len(win):
-                    j = int(np.argmax(win.mean(0)))
+                    # blame = cause head x per-frame evidence just before the crash
+                    w = win.mean(0) / max(1e-9, win.mean(0).sum())
+                    j = int(np.argmax(w * cpro if cpro is not None else w))
+                    fr.cause_conf = float((w * cpro / (w * cpro).sum())[j]) if cpro is not None else float(w[j])
                     fr.cause = FAULTS[j]
                     t = fr.crash - fr.start
+                    tw = np.where(per[lb:fr.crash - fr.start + 1, j] > 0.5)[0]
+                    t = lb + int(tw[-1]) if len(tw) else fr.crash - fr.start
                     while t > 0 and per[t - 1, j] > 0.5:
                         t -= 1
                     fr.cause_onset = fr.start + t
@@ -99,7 +106,8 @@ def coach(raw, model_path=None, device="cpu"):
              "rule_tags": a.tags,
              "crash_s": None if fr.crash is None else round(fr.crash / raw.fps, 2),
              "crash_kind": fr.crash_kind or None,
-             "cause": fr.cause, "cause_text": FAULT_TEXT.get(fr.cause) if fr.cause else None,
+             "cause": fr.cause, "cause_confidence": getattr(fr, "cause_conf", None),
+             "cause_text": FAULT_TEXT.get(fr.cause) if fr.cause else None,
              "cause_onset_s": None if fr.cause_onset is None else round(fr.cause_onset / raw.fps, 2),
              "faults": {}}
         for j, name in enumerate(FAULTS):

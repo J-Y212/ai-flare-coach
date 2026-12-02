@@ -189,7 +189,15 @@ def analyse_attempt(kpts, conf, fps, start, end, success: bool, rules: FaultRule
     act[start:end] = rep.active
     win = act[lb:rep.crash + 1]
     if win.size and win.any():
-        score = win.mean(0) + 0.5 * (sev[lb:rep.crash + 1] * win).mean(0)
+        # A fault that was already there during the good circles (e.g. slightly bent
+        # knees all along) did not cause the crash; blame what got worse before it.
+        before = act[core_s:lb]
+        base = before.mean(0) if len(before) >= int(0.3 * fps) else np.zeros(act.shape[1])
+        sev_w = (sev[lb:rep.crash + 1] * win).mean(0)
+        score = (win.mean(0) - base) + 0.5 * sev_w
+        if not (win.any(0) & (score > 0)).any():
+            score = win.mean(0) + 0.5 * sev_w
+        score = np.where(win.any(0), score, -np.inf)
         j = int(np.argmax(score))
         rep.cause = FAULTS[j]
         # walk back to where this fault began
