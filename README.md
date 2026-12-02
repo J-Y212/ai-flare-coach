@@ -9,6 +9,18 @@ YouTube videos ─► pose on every frame (RTMPose, rotation search) ─► find
   ─► auto-label success/fail + mistakes ─► (64,17,4) tensors ─► temporal CNN coach
 ```
 
+## Use it: upload a flare, get coached
+
+```bash
+pip install -r requirements.txt
+python -m flare_pose.app            # web app at http://127.0.0.1:7860 (upload -> coached video + tips)
+python -m flare_pose.coach my_flare.mp4 --render coached.mp4     # same thing on the command line
+```
+
+Film from the side or front with the whole body in frame. The coach says
+whether the flare worked, counts the circles, finds the crash and the body part
+that caused it, circles it on the video, and lists the top fixes.
+
 ## End to end
 
 ```bash

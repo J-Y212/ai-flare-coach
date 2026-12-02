@@ -7,5 +7,6 @@ matplotlib               # --plot and figures
 torch>=2.1               # coach model (CPU is fine)
 yt-dlp                   # flare_pose.download
 pytest
+gradio                   # flare_pose.app (upload web app)
 # Optional second pose backend:
 # ultralytics>=8.3
