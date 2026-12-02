@@ -1,7 +1,9 @@
 """The flare coach model: a small temporal CNN over the (64, 17, 4) pose tensor.
 
 Input per time step: x, y, vx, vy for 17 joints plus their confidence -> 85
-channels. Output: one logit for "success" and one per mistake tag (segment.TAGS).
+channels. Output: one logit for "success" and one per mistake tag (segment.TAGS), plus
+per-time-step logits for each body-part fault (faults.FAULTS), which is what
+lets the coach say *when* and *where* the attempt went wrong.
 """
 from __future__ import annotations
 
@@ -9,6 +11,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from .faults import FAULTS
 from .segment import TAGS
 from .skeleton import FLIP_PERM
 
@@ -24,10 +27,15 @@ def features(tensor: np.ndarray, conf: np.ndarray) -> np.ndarray:
     return x.reshape(x.shape[0], -1).T.copy()
 
 
-def augment(tensor: np.ndarray, conf: np.ndarray, rng: np.random.Generator):
-    """Random horizontal flip, small rotation, scale and time shift (labels unchanged)."""
+def augment(tensor: np.ndarray, conf: np.ndarray, rng: np.random.Generator, return_flip=False):
+    """Random horizontal flip, small rotation, scale and time shift.
+
+    Clip labels are unchanged. With return_flip=True also returns (flipped, shift)
+    so per-frame left/right labels can be mirrored and shifted to match.
+    """
     t, c = tensor.copy(), conf.copy()
-    if rng.random() < 0.5:
+    flipped = rng.random() < 0.5
+    if flipped:
         t = t[:, FLIP_PERM]
         c = c[:, FLIP_PERM]
         t[..., [0, 2]] *= -1
@@ -39,11 +47,13 @@ def augment(tensor: np.ndarray, conf: np.ndarray, rng: np.random.Generator):
     sh = rng.integers(-4, 5)
     t, c = np.roll(t, sh, 0), np.roll(c, sh, 0)
     t += rng.normal(0, 0.02, t.shape).astype(np.float32)
+    if return_flip:
+        return t, c, flipped, int(sh)
     return t, c
 
 
 class FlareCoachNet(nn.Module):
-    def __init__(self, n_in=N_IN, width=64, n_tags=len(TAGS), dropout=0.3):
+    def __init__(self, n_in=N_IN, width=64, n_tags=len(TAGS), n_faults=len(FAULTS), dropout=0.3):
         super().__init__()
 
         def block(i, o, d):
@@ -53,8 +63,13 @@ class FlareCoachNet(nn.Module):
         self.net = nn.Sequential(block(n_in, width, 1), block(width, width, 2),
                                  block(width, width, 4), block(width, width, 8))
         self.head = nn.Linear(2 * width, 1 + n_tags)
+        self.frame_head = nn.Conv1d(width, n_faults, 1)
 
-    def forward(self, x):  # x: (B, 85, T)
+    def forward_all(self, x):  # x: (B, 85, T)
         h = self.net(x)
-        h = torch.cat([h.mean(-1), h.amax(-1)], -1)
-        return self.head(h)  # (B, 1 + n_tags) logits
+        clip = self.head(torch.cat([h.mean(-1), h.amax(-1)], -1))  # (B, 1 + n_tags)
+        frame = self.frame_head(h).transpose(1, 2)                  # (B, T, n_faults)
+        return clip, frame
+
+    def forward(self, x):
+        return self.forward_all(x)[0]

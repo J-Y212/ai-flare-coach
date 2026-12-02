@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from .model import FlareCoachNet, augment, features
+from .faults import FAULT_FLIP, FAULTS
 from .segment import TAGS
 
 
@@ -47,6 +48,20 @@ def load_dataset(dirs):
             np.array(G), ids)
 
 
+def load_frame_labels(dirs, ids, T=64):
+    """(N, T, len(FAULTS)) per-frame fault labels and (N,) mask of attempts that have them."""
+    Fl, M = np.zeros((len(ids), T, len(FAULTS)), np.float32), np.zeros(len(ids), bool)
+    for n, i in enumerate(ids):
+        for d in map(Path, dirs):
+            p = d / "attempts" / f"{i}.npz"
+            if p.exists():
+                z = np.load(p)
+                if "frame_faults" in z.files and z["frame_faults"].shape == (T, len(FAULTS)):
+                    Fl[n], M[n] = z["frame_faults"], True
+                break
+    return Fl, M
+
+
 def auc(y, s):
     y, s = np.asarray(y, bool), np.asarray(s, float)
     if y.all() or (~y).all():
@@ -60,7 +75,7 @@ def f1(y, p):
     return float(2 * tp / (y.sum() + p.sum())) if (y.sum() + p.sum()) else float("nan")
 
 
-def fit(X, C, Y, epochs=60, lr=2e-3, seed=0, device="cpu"):
+def fit(X, C, Y, epochs=60, lr=2e-3, seed=0, device="cpu", Fl=None, M=None, frame_weight=1.0):
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     model = FlareCoachNet().to(device)
@@ -68,14 +83,29 @@ def fit(X, C, Y, epochs=60, lr=2e-3, seed=0, device="cpu"):
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)
     pos = Y.mean(0).clip(0.05, 0.95)
     pos_weight = torch.tensor((1 - pos) / pos, dtype=torch.float32, device=device)
+    if Fl is not None and M is not None and M.any():
+        fp = Fl[M].reshape(-1, Fl.shape[-1]).mean(0).clip(0.02, 0.98)
+        fpos = torch.tensor((1 - fp) / fp, dtype=torch.float32, device=device).clamp(max=10)
+    else:
+        Fl = None
     n, bs = len(X), 32
     for _ in range(epochs):
         model.train()
         for b in np.array_split(rng.permutation(n), max(1, n // bs)):
-            xb = np.stack([features(*augment(X[i], C[i], rng)) for i in b])
-            xb = torch.tensor(xb, device=device)
+            aug = [augment(X[i], C[i], rng, return_flip=True) for i in b]
+            xb = torch.tensor(np.stack([features(a[0], a[1]) for a in aug]), device=device)
+            if Fl is not None:
+                # mirror / shift per-frame labels the same way as the input
+                Fb = np.stack([np.roll(Fl[i][:, FAULT_FLIP] if a[2] else Fl[i], a[3], 0)
+                               for i, a in zip(b, aug)])
             yb = torch.tensor(Y[b], device=device)
-            loss = F.binary_cross_entropy_with_logits(model(xb), yb, pos_weight=pos_weight)
+            clip, frame = model.forward_all(xb)
+            loss = F.binary_cross_entropy_with_logits(clip, yb, pos_weight=pos_weight)
+            if Fl is not None and M[b].any():
+                # per-frame body-part fault labels (only attempts that have them)
+                fb = torch.tensor(Fb[M[b]], device=device)
+                loss = loss + frame_weight * F.binary_cross_entropy_with_logits(
+                    frame[torch.tensor(M[b], device=device)], fb, pos_weight=fpos)
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -84,10 +114,26 @@ def fit(X, C, Y, epochs=60, lr=2e-3, seed=0, device="cpu"):
 
 
 @torch.no_grad()
-def predict(model, X, C, device="cpu"):
+def predict(model, X, C, device="cpu", frames=False):
     model.eval()
     xb = torch.tensor(np.stack([features(x, c) for x, c in zip(X, C)]), device=device)
-    return torch.sigmoid(model(xb)).cpu().numpy()
+    clip, frame = model.forward_all(xb)
+    if frames:
+        return torch.sigmoid(clip).cpu().numpy(), torch.sigmoid(frame).cpu().numpy()
+    return torch.sigmoid(clip).cpu().numpy()
+
+
+def evaluate_frames(Fl, PF):
+    """Per-frame F1 per body-part fault, and how often the most-active predicted fault
+    matches the most-active labelled one (blame accuracy)."""
+    m = {}
+    for j, name in enumerate(FAULTS):
+        m[f"frame_f1_{name}"] = f1(Fl[..., j] > 0.5, PF[..., j] > 0.5)
+    has = Fl.sum(1).max(-1) > 0
+    if has.any():
+        m["blame_accuracy"] = float((Fl[has].sum(1).argmax(-1) == PF[has].sum(1).argmax(-1)).mean())
+        m["blame_n"] = int(has.sum())
+    return m
 
 
 def evaluate(Y, P):
@@ -118,6 +164,9 @@ def main(argv=None):
     print(f"{len(X)} attempts from {len(set(G))} videos, {Y[:, 0].mean():.0%} success")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    Fl, M = load_frame_labels(args.dirs, ids, X.shape[1])
+    print(f"{M.sum()} attempts have per-frame body-part fault labels")
+    PF = np.full(Fl.shape, np.nan, np.float32)
 
     vids = np.array(sorted(set(G)))
     rng = np.random.default_rng(0)
@@ -129,17 +178,22 @@ def main(argv=None):
             te = np.isin(G, test_v)
             if te.all() or not te.any():
                 continue
-            model = fit(X[~te], C[~te], Y[~te], args.epochs, device=args.device, seed=f)
-            P[te] = predict(model, X[te], C[te], args.device)
+            model = fit(X[~te], C[~te], Y[~te], args.epochs, device=args.device, seed=f,
+                        Fl=Fl[~te], M=M[~te])
+            P[te], PF[te] = predict(model, X[te], C[te], args.device, frames=True)
             print(f"fold {f}: {te.sum()} test attempts, "
                   f"acc {((P[te, 0] > .5) == (Y[te, 0] > .5)).mean():.2f}")
     ok = ~np.isnan(P[:, 0])
     metrics = {"cv": evaluate(Y[ok], P[ok]) if ok.any() else None,
-               "folds": k, "videos": int(len(vids)), "tags": TAGS}
+               "folds": k, "videos": int(len(vids)), "tags": TAGS, "faults": FAULTS}
+    okf = ok & M
+    if okf.any():
+        metrics["cv_frames"] = evaluate_frames(Fl[okf], PF[okf])
+        print(json.dumps(metrics["cv_frames"], indent=1))
     print(json.dumps(metrics["cv"], indent=1))
 
-    model = fit(X, C, Y, args.epochs, device=args.device)
-    torch.save({"state_dict": model.state_dict(), "tags": TAGS}, out / "coach.pt")
+    model = fit(X, C, Y, args.epochs, device=args.device, Fl=Fl, M=M)
+    torch.save({"state_dict": model.state_dict(), "tags": TAGS, "faults": FAULTS}, out / "coach.pt")
     (out / "metrics.json").write_text(json.dumps(metrics, indent=1))
     with open(out / "cv_predictions.csv", "w", newline="") as f:
         w = csv.writer(f)

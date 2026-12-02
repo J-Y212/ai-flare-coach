@@ -25,10 +25,11 @@ import numpy as np
 
 from .extract import RawPose
 from .process import keypoints_to_tensor
-from .segment import TAGS, LabelRules, SegmentRules, find_attempts
+from .faults import FAULTS, analyse_attempt, per_frame, resample_bool
+from .segment import TAGS, LabelRules, SegmentRules, clean_track, find_attempts
 
 FIELDS = ["id", "video", "source", "start_s", "end_s", "rotations", "hip_height", "knee_deg",
-          "split", "auto_label", "auto_tags", "override", "override_tags"]
+          "split", "auto_label", "auto_tags", "crash_s", "cause", "override", "override_tags"]
 
 
 def load_labels(path: Path) -> dict:
@@ -88,7 +89,7 @@ def write_review_html(out_dir: Path, rows: dict):
         items.append(
             f'<div style="margin:8px 0"><b style="color:{color}">{k}: {lab}</b> '
             f'rot={r["rotations"]} hip={r["hip_height"]} knee={r["knee_deg"]} split={r["split"]} '
-            f'tags=[{r["auto_tags"]}] <a href="{link}">{r["start_s"]}-{r["end_s"]}s</a><br>'
+            f'tags=[{r["auto_tags"]}] crash={r.get("crash_s", "")}s cause={r.get("cause", "")} <a href="{link}">{r["start_s"]}-{r["end_s"]}s</a><br>'
             f'<img src="{img}" style="max-width:100%" loading="lazy"></div>')
     (out_dir / "review.html").write_text(
         "<html><body style='font-family:sans-serif'><h2>Auto-detected flare attempts</h2>"
@@ -156,6 +157,7 @@ def main(argv=None):
             continue
 
         attempts, _ = find_attempts(raw.kpts, raw.conf, raw.fps, seg, lab)
+        fcache = per_frame(clean_track(raw.kpts, raw.conf), raw.fps) if attempts else None
         # drop stale rows of this video, keeping overrides by id
         old = {k: v for k, v in rows.items() if v["video"] == name}
         for k in old:
@@ -167,15 +169,19 @@ def main(argv=None):
             except ValueError as e:
                 print(f"  [fail] {aid}: {e}")
                 continue
+            fr = analyse_attempt(raw.kpts, raw.conf, raw.fps, a.start, a.end, a.success, cache=fcache)
             np.savez_compressed(out / "attempts" / f"{aid}.npz", tensor=res["tensor"], conf=res["conf"],
                                 visible=res["visible"], torso_angle=res["torso_angle"],
                                 fps=raw.fps, success=a.success,
-                                tags=np.array([t in a.tags for t in TAGS]))
+                                tags=np.array([t in a.tags for t in TAGS]),
+                                frame_faults=resample_bool(fr.active, len(res["tensor"])))
             r = {"id": aid, "video": name, "source": source, "start_s": f"{a.start_s:.2f}",
                  "end_s": f"{a.end_s:.2f}", "rotations": a.rotations,
                  "hip_height": f"{a.hip_height:.2f}", "knee_deg": f"{a.knee_deg:.0f}",
                  "split": f"{a.split:.2f}", "auto_label": "success" if a.success else "fail",
-                 "auto_tags": ";".join(a.tags), "override": "", "override_tags": ""}
+                 "auto_tags": ";".join(a.tags), "override": "", "override_tags": "",
+                 "crash_s": "" if fr.crash is None else f"{fr.crash / raw.fps:.2f}",
+                 "cause": fr.cause or ""}
             if aid in old:
                 r["override"], r["override_tags"] = old[aid].get("override", ""), old[aid].get("override_tags", "")
             rows[aid] = r

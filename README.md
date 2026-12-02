@@ -46,6 +46,38 @@ private research use only and are git-ignored; nothing derived from them is
 committed. BRACE keypoints (`tools/brace_to_raw.py`) are an optional extra source
 of real breakdancing poses.
 
+## Pinpointing what went wrong (per frame, per body part)
+
+`flare_pose/faults.py` checks every frame of an attempt for faults tied to
+specific joints, and `flare_pose/render.py` draws them:
+
+| fault | joints circled | per-frame rule (torso lengths above the floor) |
+|---|---|---|
+| Hips dropping too low | both hips | mid-hip height < 0.8 |
+| Left / right leg not high enough | that knee + ankle | ankle height < 0.5 |
+| Left / right knee bent | that knee | knee angle < 140° |
+| Legs too close together | both ankles | ankle gap < 0.8 |
+| Support arm bending | elbow of the hand on the floor | elbow angle < 140° |
+
+For a failed attempt the **crash** is the first frame where hips or a knee hit
+the floor (or the flare posture ends), and the **cause** is the fault most
+active in the 0.6 s before it; the coach reports when that fault started.
+Per-side leg faults are skipped on frames where the pose model has put both
+ankles on the same leg.
+
+The model has a per-frame head (`FlareCoachNet.forward_all`) trained on these
+per-frame labels (resampled to 64 steps, mirrored with left/right flips), so at
+inference the coach can localise faults from the model; `train.py` reports
+per-frame F1 per fault and "blame accuracy" in `metrics.json`.
+
+```bash
+python -m flare_pose.coach attempt.mp4 --model runs/coach/coach.pt --render coached.mp4
+```
+
+The output video circles and labels the body part at fault on every frame it is
+wrong, shows "Going wrong: ..." from the moment the cause starts, freezes on the
+crash with the cause circled, and has a fault timeline along the bottom.
+
 ---
 
 # flare_pose: video clip → 64 × 17 × 4 pose tensor
